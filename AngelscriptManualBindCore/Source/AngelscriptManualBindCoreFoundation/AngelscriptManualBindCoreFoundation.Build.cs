@@ -206,7 +206,6 @@ namespace UnrealBuildTool.Rules
 				"Core",
 				"CoreUObject",
 				"AngelscriptCode",
-                "StructUtils"
 			});
 
 			PrivateDependencyModuleNames.AddRange(new string[]

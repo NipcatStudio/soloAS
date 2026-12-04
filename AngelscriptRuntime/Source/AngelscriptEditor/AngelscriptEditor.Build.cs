@@ -75,7 +75,6 @@ namespace UnrealBuildTool.Rules
                                                                                                          
                                                                                                                    
 				"SoloASBridgeEditor",
-                "StructUtils",
                                                                                                                  
 			});
 

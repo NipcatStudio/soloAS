@@ -121,7 +121,6 @@ namespace UnrealBuildTool.Rules
                                                                                        
                                                                                                     
 			PublicDependencyModuleNames.Add("SoloASBridge");
-			PublicDependencyModuleNames.Add("StructUtils");
                                                                                                   
 
 			/* Link to libraries used in core angelscript code */

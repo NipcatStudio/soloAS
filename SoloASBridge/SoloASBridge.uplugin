@@ -1076,11 +1076,6 @@
       "Optional": true
     },
     {
-      "Name": "StructUtils",
-      "Enabled": false,
-      "Optional": true
-    },
-    {
       "Name": "StylusInput",
       "Enabled": false,
       "Optional": true

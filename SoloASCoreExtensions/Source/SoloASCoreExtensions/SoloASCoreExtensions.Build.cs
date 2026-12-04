@@ -35,7 +35,7 @@ public sealed class SoloASCoreExtensions : ModuleRules
         }
         PrivateIncludePaths.Add(Path.Combine(ModuleDirectory, "Private"));
 
-        PublicDependencyModuleNames.AddRange(new[] { "AngelscriptCode", "Core", "CoreUObject", "StructUtils" });
+        PublicDependencyModuleNames.AddRange(new[] { "AngelscriptCode", "Core", "CoreUObject" });
 
         PrivateDependencyModuleNames.AddRange(
             new[]
