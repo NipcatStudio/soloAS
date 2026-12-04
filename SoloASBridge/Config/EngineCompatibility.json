@@ -26,12 +26,20 @@
       "verificationLevel": "full"
     },
     "5.7": {
-      "policy": "last-patch-only",
+      "policy": "track-all-patches",
       "validationPolicy": "latest-patch-only",
-      "minimumPatch": 4,
+      "minimumPatch": 1,
       "status": "validated",
       "supported": true,
       "patches": {
+        "1": {
+          "installedBuild": {
+            "changelist": 48512491,
+            "compatibleChangelist": 47537391,
+            "branch": "++UE5+Release-5.7"
+          },
+          "validated": false
+        },
         "4": {
           "installedBuild": {
             "changelist": 51494982,

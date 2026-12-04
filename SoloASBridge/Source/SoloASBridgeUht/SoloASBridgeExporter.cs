@@ -981,7 +981,30 @@ public static class SoloASBridgeExporter
     {
         StringBuilder type = new();
         ushort traits = GetNativeDeclarationTraitBits(property);
-        if ((traits & CppConstTrait) != 0) type.Append("const ");
+        bool prefixConst = (traits & CppConstTrait) != 0;
+        bool pointerConst = property.MetaData.ContainsKey("PointerConst");
+        if (prefixConst && property.PointerType == UhtPointerType.Native
+            && property.Outer is UhtFunction function && function.Outer is UhtClass { Declarations: not null } owner)
+        {
+            // UHT 将指针两侧的 const 合并为 NativeConst。UHT folds both pointer qualifiers into NativeConst.
+            string name = ReferenceEquals(property, function.ReturnProperty) ? function.SourceName : property.SourceName;
+            UhtToken[]? tokens = owner.Declarations.FirstOrDefault(decl => ReferenceEquals(decl.Function, function)).Tokens;
+            if (tokens != null)
+            {
+                for (int i = 2; i < tokens.Length; ++i)
+                {
+                    if (!tokens[i].IsIdentifier(name)) continue;
+                    int qualifier = tokens[i - 1].IsSymbol('&') ? i - 2 : i - 1;
+                    if (qualifier < 1 || !tokens[qualifier].IsIdentifier("const") || !tokens[qualifier - 1].IsSymbol('*')) continue;
+                    pointerConst = true;
+                    prefixConst = false;
+                    for (int j = qualifier - 2; j >= 0 && (tokens[j].IsIdentifier() || tokens[j].IsSymbol("::")); --j)
+                        prefixConst |= tokens[j].IsIdentifier("const");
+                    break;
+                }
+            }
+        }
+        if (prefixConst) type.Append("const ");
         if (property is UhtDelegateProperty delegateProperty && delegateProperty.Function.Outer is UhtClass delegateOwner)
             type.Append(NativeClassName(delegateOwner)).Append("::");
         if (property is UhtMulticastDelegateProperty multicastProperty && multicastProperty.Function.Outer is UhtClass multicastOwner)
@@ -990,7 +1013,7 @@ public static class SoloASBridgeExporter
             type.Append("TEnumAsByte<").Append(byteProperty.Enum.CppType).Append('>');
         else
             property.AppendText(type, UhtPropertyTextType.GenericFunctionArgOrRetVal);
-        if (property.MetaData.ContainsKey("PointerConst")) type.Append(" const");
+        if (pointerConst) type.Append(" const");
         if (includeReference && (traits & CppRefTrait) != 0) type.Append('&');
         return type.ToString();
     }
@@ -1289,35 +1312,18 @@ template struct TSoloAS54WaitGrant<FSoloAS54StaticWaitAccess, &UStaticMesh::Wait
             string returnType = function.ReturnProperty is UhtProperty nativeResult ? NativeType(nativeResult) : "void";
             bool returnsReference = function.ReturnProperty is UhtProperty referenceResult
                 && (GetNativeDeclarationTraitBits(referenceResult) & CppRefTrait) != 0;
-            output.Append("static void ").Append(NativeReferenceCallerName(function))
-                .Append("(UObject* Target, void** Arguments, void* ReturnValue)\n{\n    using FNative = ")
+            // 条件编译可改变 C++ 访问权限。Conditional access labels can differ from UHT's function flags.
+            string caller = NativeReferenceCallerName(function);
+            string accessTag = caller + "_Access";
+            output.Append("struct ").Append(accessTag).Append(" { using FNative = ")
                 .Append(returnType).Append(isStatic ? " (*) (" : " (" + owner + "::*) (")
-                .Append(signature).Append(')');
-            if (!isStatic && isConst) output.Append(" const");
-            output.Append(";\n");
-            if (function.FunctionFlags.HasAnyFlags(EFunctionFlags.Protected))
-                output.Append("    struct FProtectedAccess : ").Append(owner)
-                    .Append(" { static FNative Resolve() { return static_cast<FNative>(&FProtectedAccess::")
-                    .Append(function.CppImplName).Append("); } };\n    auto Native = FProtectedAccess::Resolve();\n");
-            else if (function.FunctionFlags.HasAnyFlags(EFunctionFlags.Private))
-            {
-                string tag = NativeReferenceCallerName(function) + "_Access";
-                string declaration = output.ToString();
-                int functionStart = declaration.LastIndexOf("static void " + NativeReferenceCallerName(function), StringComparison.Ordinal);
-                string pointer = returnType + (isStatic ? " (*) (" : " (" + owner + "::*) (")
-                    + signature + ")" + (!isStatic && isConst ? " const" : "");
-                StringBuilder access = new();
-                access.Append("struct ").Append(tag).Append(" { using FNative = ").Append(pointer)
-                    .Append("; friend FNative Resolve(").Append(tag).Append("); };\n")
-                    .Append("template<class T, typename T::FNative Function> struct ").Append(tag).Append("_Grant { friend typename T::FNative Resolve(T) { return Function; } };\n")
-                    .Append("template struct ").Append(tag).Append("_Grant<").Append(tag).Append(", static_cast<").Append(tag).Append("::FNative>(&")
-                    .Append(owner).Append("::").Append(function.CppImplName).Append(")>;\n");
-                output.Insert(functionStart, access.ToString());
-                output.Append("    auto Native = static_cast<FNative>(Resolve(").Append(tag).Append("{}));\n");
-            }
-            else
-                output.Append("    auto Native = static_cast<FNative>(&").Append(owner).Append("::")
-                    .Append(function.CppImplName).Append(");\n");
+                .Append(signature).Append(isConst && !isStatic ? ") const" : ")")
+                .Append("; friend FNative Resolve(").Append(accessTag).Append("); };\n")
+                .Append("template<class T, typename T::FNative Function> struct ").Append(accessTag).Append("_Grant { friend typename T::FNative Resolve(T) { return Function; } };\n")
+                .Append("template struct ").Append(accessTag).Append("_Grant<").Append(accessTag).Append(", static_cast<").Append(accessTag).Append("::FNative>(&")
+                .Append(owner).Append("::").Append(function.CppImplName).Append(")>;\n")
+                .Append("static void ").Append(caller).Append("(UObject* Target, void** Arguments, void* ReturnValue)\n{\n")
+                .Append("    auto Native = Resolve(").Append(accessTag).Append("{});\n");
             output.Append(returnType == "void" ? "    " : returnsReference ? "    auto& Result = " : "    const auto& Result = ");
             if (isStatic) output.Append("Native(");
             else output.Append("(static_cast<").Append(isConst ? "const " : "").Append(owner)
@@ -1327,7 +1333,7 @@ template struct TSoloAS54WaitGrant<FSoloAS54StaticWaitAccess, &UStaticMesh::Wait
                 if (index != 0) output.Append(", ");
                 UhtProperty property = parameters[index];
                 string type = NativeType(property, false);
-                bool rawObject = property is UhtObjectProperty && type.TrimEnd().EndsWith("*", StringComparison.Ordinal)
+                bool rawObject = property is UhtObjectProperty && (type.EndsWith("*", StringComparison.Ordinal) || type.EndsWith("* const", StringComparison.Ordinal))
                     && property.RefQualifier == UhtPropertyRefQualifier.None;
                 output.Append(rawObject ? "static_cast<" : "*static_cast<").Append(type)
                     .Append(rawObject ? ">(Arguments[" : "*>(Arguments[").Append(index).Append("])");

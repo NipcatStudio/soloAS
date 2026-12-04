@@ -1,0 +1,14 @@
+**/Binaries/
+**/Intermediate/
+**/Saved/
+**/.vs/
+**/obj/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pdb
+*.exp
+*.obj
+*.cache
+
+!AngelscriptAutoBind/ThirdParty/libffi/lib/Win64/ffi.lib
