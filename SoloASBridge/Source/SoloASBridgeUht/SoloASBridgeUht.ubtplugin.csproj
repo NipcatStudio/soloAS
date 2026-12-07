@@ -41,6 +41,10 @@
     <PropertyGroup Condition="!$([System.IO.File]::ReadAllText('$(EngineDir)\Source\Programs\Shared\EpicGames.UHT\Utils\UhtExport.cs').Contains('GetModuleShortestIncludePath'))">
       <DefineConstants>$(DefineConstants);SOLOAS_UHT_LEGACY_INCLUDE_PATH</DefineConstants>
     </PropertyGroup>
+    <!-- UE 5.8 marks UhtExporterOptions.CompileOutput obsolete(error: true) and drops GatherExtraGeneratedCPPFileTypes. -->
+    <PropertyGroup Condition="Exists('$(EngineDir)\Source\Programs\Shared\EpicGames.UHT\Tables\UhtExporterTable.cs') and $([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.File]::ReadAllText('$(EngineDir)\Source\Programs\Shared\EpicGames.UHT\Tables\UhtExporterTable.cs')), '\[Obsolete[^\]]*\]\s*CompileOutput\b'))">
+      <DefineConstants>$(DefineConstants);SOLOAS_UHT_NO_COMPILE_OUTPUT</DefineConstants>
+    </PropertyGroup>
     <!-- SOLOAS-COMPAT-BEGIN(==5.7) Select the reviewed legacy native caller branch [test: SoloAS.NativeReferenceReturns] [id: CS.Compatibility.Bridge.SoloASBridgeExporter.ExperimentalAnnotation57] -->
     <PropertyGroup Condition="$([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.File]::ReadAllText('$(EngineDir)\Build\Build.version')), '&quot;MinorVersion&quot;\s*:\s*7\s*,'))">
       <DefineConstants>$(DefineConstants);SOLOAS_UHT_UE57</DefineConstants>

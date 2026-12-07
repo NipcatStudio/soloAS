@@ -32,13 +32,14 @@ public static class SoloASBridgeExporter
         Name = "SoloASBridgeMetadata",
         Description = "Export module-owned script metadata through Core.",
         ModuleName = "SoloASBridge",
-#if SOLOAS_UHT_UE54
+#if SOLOAS_UHT_UE54 || SOLOAS_UHT_NO_COMPILE_OUTPUT
         Options = UhtExporterOptions.Default,
 #else
         Options = UhtExporterOptions.Default | UhtExporterOptions.CompileOutput,
 #endif
         CppFilters = new[] { "*.soloasbridge.cpp", "*.soloasbridge.gen.cpp" },
-        HeaderFilters = new[] { "*.soloasbridge.types.h" }
+        HeaderFilters = new[] { "*.soloasbridge.types.h" },
+        OtherFilters = new[] { "*.soloasbridge.inl" }
     )]
     public static void Export(IUhtExportFactory factory)
     {
@@ -214,12 +215,32 @@ public static class SoloASBridgeExporter
                 .Append(module.ShortName).Append("_Unregister() { SoloASBridgeGenerated_")
                 .Append(module.ShortName).Append("::Registration.Unregister(); }\n");
         // Plugin MakePath always redirects to PluginModule, even with a module argument.
-        factory.CommitOutput(Path.Combine(module.Module.OutputDirectory,
-#if SOLOAS_UHT_UE54
-            // UE 5.4 UEBuildModuleCPP discovers generated translation units by this suffix.
-            "sb.soloasbridge.gen.cpp"), output);
+#if SOLOAS_UHT_NO_COMPILE_OUTPUT
+        // UE 5.8 prepopulates UHT output directories before UHT finishes and drops CompileOutput;
+        // emit an .inl payload and include it from the module's always-compiled .init.gen.cpp.
+        const string payloadName = "sb.soloasbridge.inl";
+        factory.CommitOutput(Path.Combine(module.Module.OutputDirectory, payloadName), output);
+        string initPath = Path.Combine(module.Module.OutputDirectory, $"{module.ShortName}.init.gen.cpp");
+        if (File.Exists(initPath))
+        {
+            const string includeDirective = "#include \"" + payloadName + "\"";
+            string initContent = File.ReadAllText(initPath);
+            if (!initContent.Contains(includeDirective, StringComparison.Ordinal))
+            {
+                StringBuilder patchedInit = new(initContent);
+                if (patchedInit.Length > 0 && patchedInit[patchedInit.Length - 1] != '\n')
+                {
+                    patchedInit.Append('\n');
+                }
+                patchedInit.Append(includeDirective).Append('\n');
+                factory.CommitOutput(initPath, patchedInit);
+            }
+        }
+#elif SOLOAS_UHT_UE54
+        // UE 5.4 UEBuildModuleCPP discovers generated translation units by this suffix.
+        factory.CommitOutput(Path.Combine(module.Module.OutputDirectory, "sb.soloasbridge.gen.cpp"), output);
 #else
-            "sb.soloasbridge.cpp"), output);
+        factory.CommitOutput(Path.Combine(module.Module.OutputDirectory, "sb.soloasbridge.cpp"), output);
 #endif
     }
     private static void CollectFunctions(
