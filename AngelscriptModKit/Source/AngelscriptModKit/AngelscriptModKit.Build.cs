@@ -21,18 +21,21 @@ namespace UnrealBuildTool.Rules
 			if (Target.Configuration == UnrealTargetConfiguration.Shipping && Target.ProjectFile != null)
 			{
 				string Config = Path.Combine(Target.ProjectFile.Directory.FullName, "Config", "DefaultEngine.ini");
-				ExternalDependencies.Add(Config);
 				bool InSection = false;
-				if (File.Exists(Config)) foreach (string Raw in File.ReadLines(Config))
+				if (File.Exists(Config))
 				{
-					string Line = Raw.Trim();
-					if (Line.StartsWith("[")) InSection = Line == "[/Script/AngelscriptModKit.ModKitSettings]";
-					if (!InSection) continue;
-					string[] Pair = Line.Split(new[] { '=' }, 2);
-					if (Pair.Length != 2) continue;
-					string Name = Pair[0].Trim(), Value = Pair[1].Trim().Trim('"');
-					if (Name == "PatchPublicKeyBase64") PackageKey = Value;
-					if (Name == "PatchVerifyKeyId") PackageKeyId = Value;
+					ExternalDependencies.Add(Config);
+					foreach (string Raw in File.ReadLines(Config))
+					{
+						string Line = Raw.Trim();
+						if (Line.StartsWith("[")) InSection = Line == "[/Script/AngelscriptModKit.ModKitSettings]";
+						if (!InSection) continue;
+						string[] Pair = Line.Split(new[] { '=' }, 2);
+						if (Pair.Length != 2) continue;
+						string Name = Pair[0].Trim(), Value = Pair[1].Trim().Trim('"');
+						if (Name == "PatchPublicKeyBase64") PackageKey = Value;
+						if (Name == "PatchVerifyKeyId") PackageKeyId = Value;
+					}
 				}
 			}
 			if (!Regex.IsMatch(PackageKey, @"^[A-Za-z0-9+/=]*$") || !Regex.IsMatch(PackageKeyId, @"^[A-Za-z0-9_.-]*$"))
@@ -48,9 +51,9 @@ namespace UnrealBuildTool.Rules
 			if (Target.ProjectFile != null)
 			{
 				string Manifest = Path.Combine(Target.ProjectFile.Directory.FullName, "Script", "ModuleCaches", "ModuleCaches.json");
-				ExternalDependencies.Add(Manifest);
 				if (File.Exists(Manifest))
 				{
+					ExternalDependencies.Add(Manifest);
 					RuntimeDependencies.Add("$(ProjectDir)/Script/ModuleCaches/ModuleCaches.json", StagedFileType.UFS);
 					foreach (JsonObject Module in JsonObject.Read(new FileReference(Manifest)).GetObjectArrayField("modules"))
 					{
