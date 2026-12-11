@@ -43,7 +43,8 @@
 
 #if WITH_EDITOR
 #include "HAL/FileManager.h"
-#include "SourceCodeNavigation.h"
+#include "Interfaces/IPluginManager.h"
+#include "Misc/Paths.h"
 #endif
 
 #include "StartAngelscriptHeaders.h"
@@ -1080,41 +1081,116 @@ extern void BindBlueprintCallable(TSharedRef<FAngelscriptType> InType, UFunction
  */
 
 #if WITH_EDITOR
+namespace
+{
+	// 收集路径位于 /Plugins/Editor/、模块名为 Editor 或位于 <Plugin>/Source/Editor/<Module> 的脚本包，等价替代 ClassHeaderPath 全盘扫描。
+	// Collects script packages under /Plugins/Editor/, named Editor, or under <Plugin>/Source/Editor/<Module> without filesystem recursion.
+	const TSet<FName>& GetEditorPathPluginScriptPackages()
+	{
+		static const TSet<FName> Packages = []()
+		{
+			TSet<FName> Result;
+			Result.Add(FName(TEXT("/Script/AngelscriptEditor")));
+
+			IFileManager& FileManager = IFileManager::Get();
+			for (const TSharedRef<IPlugin>& Plugin : IPluginManager::Get().GetDiscoveredPlugins())
+			{
+				FString NormalizedBaseDir = Plugin->GetBaseDir();
+				FPaths::NormalizeDirectoryName(NormalizedBaseDir);
+				const bool bUnderEditorPlugins =
+					NormalizedBaseDir.Contains(TEXT("/Plugins/Editor/")) ||
+					NormalizedBaseDir.EndsWith(TEXT("/Plugins/Editor"));
+
+				const FString PluginSourceEditorDir = NormalizedBaseDir / TEXT("Source/Editor");
+				const bool bHasPluginSourceEditorDir = FileManager.DirectoryExists(*PluginSourceEditorDir);
+
+				for (const FModuleDescriptor& ModuleDesc : Plugin->GetDescriptor().Modules)
+				{
+					if (bUnderEditorPlugins
+						|| ModuleDesc.Name == TEXT("Editor")
+						|| (bHasPluginSourceEditorDir && FileManager.DirectoryExists(*(PluginSourceEditorDir / ModuleDesc.Name.ToString()))))
+					{
+						Result.Add(FName(*FString::Printf(TEXT("/Script/%s"), *ModuleDesc.Name.ToString())));
+					}
+				}
+			}
+			return Result;
+		}();
+		return Packages;
+	}
+
+	// 按 FName 缓存并 O(1) 判定包是否属于编辑器专有模块，避免 GC 或热重载后指针复用导致误判。
+	// Evaluates editor-only package membership in O(1) and caches by FName to avoid dangling pointer keys across GC or hot-reload.
+	bool IsEditorOnlyScriptPackage(const UPackage* Package)
+	{
+		if (Package == nullptr)
+		{
+			return false;
+		}
+
+		const FName PackageFName = Package->GetFName();
+		static TMap<FName, bool> CachedPackages;
+		if (const bool* CachedValue = CachedPackages.Find(PackageFName))
+		{
+			return *CachedValue;
+		}
+
+		bool bIsEditor = false;
+
+		// Check if the struct lives in an editor-only module package
+		if (Package->HasAnyPackageFlags(PKG_EditorOnly | PKG_UncookedOnly))
+		{
+			bIsEditor = true;
+		}
+
+		// Check if the struct is in a package that's specifically marked editor only by the game
+		if (!bIsEditor && FAngelscriptManager::Get().ConfigSettings->AdditionalEditorOnlyScriptPackageNames.Contains(PackageFName))
+		{
+			bIsEditor = true;
+		}
+
+		// Match legacy /Plugins/Editor/, <Plugin>/Source/Editor/<Module>, and /Source/AngelscriptEditor/ rules from in-memory descriptors.
+		if (!bIsEditor && GetEditorPathPluginScriptPackages().Contains(PackageFName))
+		{
+			bIsEditor = true;
+		}
+
+		// Match legacy /Source/Editor/ rule (covers Engine/Source/Editor modules with PackageOverrideType.EngineDeveloper
+		// such as AIGraph, AnimGraph, BlueprintGraph, GameplayTasksEditor, MovieSceneTools, UMGEditor) via O(1) stat.
+		if (!bIsEditor)
+		{
+			const FString PackageName = PackageFName.ToString();
+			static const FString ScriptPrefix(TEXT("/Script/"));
+			if (PackageName.StartsWith(ScriptPrefix))
+			{
+				const FString ModuleName = PackageName.Mid(ScriptPrefix.Len());
+				static const FString EngineEditorDir = FPaths::EngineSourceDir() / TEXT("Editor");
+				static const FString EngineEditorExpDir = EngineEditorDir / TEXT("Experimental");
+				static const FString ProjectEditorDir = FPaths::GameSourceDir() / TEXT("Editor");
+				static const bool bHasProjectEditorDir = IFileManager::Get().DirectoryExists(*ProjectEditorDir);
+
+				IFileManager& FileManager = IFileManager::Get();
+				if (FileManager.DirectoryExists(*(EngineEditorDir / ModuleName))
+					|| FileManager.DirectoryExists(*(EngineEditorExpDir / ModuleName))
+					|| (bHasProjectEditorDir && FileManager.DirectoryExists(*(ProjectEditorDir / ModuleName))))
+				{
+					bIsEditor = true;
+				}
+			}
+		}
+
+		CachedPackages.Add(PackageFName, bIsEditor);
+		return bIsEditor;
+	}
+}
+
 bool IsEditorOnlyStruct(UStruct* Struct)
 {
 	static TMap<UStruct*, bool> CachedEditorStructs;
 	if (const bool* CachedValue = CachedEditorStructs.Find(Struct))
 		return *CachedValue;
 
-	bool bIsEditor = false;
-
-	// Check if the struct lives in an editor-only module package
-	if (Struct->GetOutermost()->HasAnyPackageFlags(PKG_EditorOnly | PKG_UncookedOnly))
-	{
-		bIsEditor = true;
-	}
-
-	// Check if the struct is in a package that's specifically marked editor only by the game
-	if (!bIsEditor && FAngelscriptManager::Get().ConfigSettings->AdditionalEditorOnlyScriptPackageNames.Contains(Struct->GetOutermost()->GetFName()))
-	{
-		bIsEditor = true;
-	}
-
-	// See if we can find the module that this struct is in
-	FString ClassHeaderPath;
-	if (!bIsEditor && FSourceCodeNavigation::FindClassHeaderPath(Struct, ClassHeaderPath))
-	{
-		if (ClassHeaderPath.Contains(TEXT("/Source/Editor/"))
-			|| ClassHeaderPath.Contains(TEXT("\\Source\\Editor\\"))
-			|| ClassHeaderPath.Contains(TEXT("/Plugins/Editor/"))
-			|| ClassHeaderPath.Contains(TEXT("\\Plugins\\Editor\\"))
-			|| ClassHeaderPath.Contains(TEXT("\\Source\\AngelscriptEditor\\"))
-			|| ClassHeaderPath.Contains(TEXT("/Source/AngelscriptEditor/"))
-			)
-		{
-			bIsEditor = true;
-		}
-	}
+	bool bIsEditor = IsEditorOnlyScriptPackage(Struct->GetOutermost());
 
 	if (!bIsEditor && Struct->GetSuperStruct() != nullptr)
 		bIsEditor = IsEditorOnlyStruct(Struct->GetSuperStruct());

@@ -6,17 +6,22 @@
 #include "AngelscriptCodeModule.h"
 #include "Dom/JsonObject.h"
 #include "AngelscriptManager.h"
+#include "Async/Async.h"
+#include "Async/Future.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
 #include "Containers/Ticker.h"
 #include "Containers/StringConv.h"
 #include "HAL/PlatformTime.h"
 #include "HAL/PlatformProcess.h"
+#include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Compression.h"
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
 #include "Serialization/JsonWriter.h"
 #include "Serialization/JsonSerializer.h"
+#include "Templates/Atomic.h"
 
 #if SOLOAS_WITH_TOOLS_PROVIDER
 #include "SoloASDeveloperToolsProviders.h"
@@ -27,6 +32,44 @@ DEFINE_LOG_CATEGORY_STATIC(LogAngelscriptAutoBindMcp, Log, All);
 
 namespace
 {
+	// 控制交互式编辑器启动时是否延后 AutoBind MCP 目录全量导出；commandlet 与恢复模式参数始终立即导出。
+	// Controls whether interactive editor startup defers full AutoBind MCP catalog export; commandlets and recovery flags always export immediately.
+	static TAutoConsoleVariable<int32> CVarAutoBindMcpDeferStartupExport(
+		TEXT("AutoBind.Mcp.DeferStartupExport"),
+		1,
+		TEXT("交互式编辑器启动时延后 AutoBind MCP 符号目录导出（0=启动期立即导出，1=空闲延后+MCP按需补刷）。"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<float> CVarAutoBindMcpStartupIdleDelaySeconds(
+		TEXT("AutoBind.Mcp.StartupIdleDelaySeconds"),
+		15.0f,
+		TEXT("交互式编辑器启动后延迟执行首次 AutoBind MCP 目录刷新的秒数（<=0 表示仅在首次 MCP 请求或热重载时刷新）。"),
+		ECVF_Default);
+
+	bool ShouldDeferStartupExport()
+	{
+		if (CVarAutoBindMcpDeferStartupExport.GetValueOnAnyThread() == 0)
+		{
+			return false;
+		}
+		if (IsRunningCommandlet()
+			|| FParse::Param(FCommandLine::Get(), TEXT("as-exit-on-error"))
+			|| FParse::Param(FCommandLine::Get(), TEXT("as-export-mcp-catalog")))
+		{
+			return false;
+		}
+		return true;
+	}
+
+	// 用于异步快照导出代际去重与模块卸载快速中止的共享原子状态。
+	// Shared atomic state for generation deduplication and fast cancellation during module shutdown.
+	struct FAsyncMetadataExportState
+	{
+		TAtomic<uint64> Generation{0};
+		TAtomic<bool> bShuttingDown{false};
+	};
+
+	TFunction<void()> EnsureCatalogReadyForMcpCall;
     bool bCatalogRegistrationActive = false;
 #if SOLOAS_WITH_TOOLS_PROVIDER
     class FAutoBindCatalogRegistration final : public SoloASDeveloperTools::IMcpToolProvider
@@ -47,6 +90,10 @@ namespace
             if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(ArgumentsJson), Arguments)
                 || !Arguments || !Arguments->Values.IsEmpty())
                 return {false, TEXT("invalid_arguments"), TEXT("Catalog status takes no arguments.")};
+            if (IsInGameThread() && EnsureCatalogReadyForMcpCall)
+            {
+                EnsureCatalogReadyForMcpCall();
+            }
             const auto Snapshot = AngelscriptAutoBind::Mcp::FApiCatalogProvider::Get().GetSnapshot();
             const auto Data = MakeShared<FJsonObject>();
             Data->SetBoolField(TEXT("ready"), Snapshot.bReady);
@@ -80,7 +127,12 @@ namespace
 	constexpr int32 ProviderMetadataDocumentationSummaryLength = 160;
 	static volatile int32 ProviderMetadataTemporaryFileCounter = 0;
 
-	bool WriteProviderMetadataSnapshot(const AngelscriptAutoBind::Mcp::FApiCatalogReadView& View, FString& OutFailure, bool bNativeBootstrap = false)
+	bool WriteProviderMetadataSnapshot(
+		const AngelscriptAutoBind::Mcp::FApiCatalogReadView& View,
+		FString& OutFailure,
+		bool bNativeBootstrap = false,
+		const TSharedPtr<FAsyncMetadataExportState>& AsyncState = nullptr,
+		uint64 ExpectedGeneration = 0)
 	{
 		using namespace AngelscriptAutoBind::Mcp;
 		if (!View.Current.bReady || View.Current.Symbols.Num() > 250000)
@@ -88,6 +140,12 @@ namespace
 			OutFailure = TEXT("provider-snapshot-not-ready-or-symbol-limit");
 			return false;
 		}
+
+		const auto IsSuperseded = [&AsyncState, ExpectedGeneration]() -> bool
+		{
+			return AsyncState.IsValid()
+				&& (AsyncState->bShuttingDown.Load() || AsyncState->Generation.Load() != ExpectedGeneration);
+		};
 
 		FString Json;
 		const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
@@ -98,8 +156,14 @@ namespace
 		Writer->WriteValue(TEXT("registry_scope"), bNativeBootstrap ? TEXT("native-precompile") : TEXT("final"));
 		Writer->WriteValue(TEXT("api_tiers_enabled"), View.Current.bApiTiersEnabled);
 		Writer->WriteArrayStart(TEXT("symbols"));
-		for (const FApiSymbol& Symbol : View.Current.Symbols)
+		for (int32 Index = 0; Index < View.Current.Symbols.Num(); ++Index)
 		{
+			if ((Index & 0xFFF) == 0 && IsSuperseded())
+			{
+				OutFailure = TEXT("provider-metadata-export-superseded");
+				return false;
+			}
+			const FApiSymbol& Symbol = View.Current.Symbols[Index];
 			Writer->WriteObjectStart();
 			Writer->WriteValue(TEXT("id"), Symbol.Id);
 			Writer->WriteValue(TEXT("origin"), GetApiOriginName(Symbol.Origin));
@@ -153,6 +217,11 @@ namespace
 			OutFailure = FString::Printf(TEXT("provider-metadata-json-size:%d"), JsonBytes);
 			return false;
 		}
+		if (IsSuperseded())
+		{
+			OutFailure = TEXT("provider-metadata-export-superseded");
+			return false;
+		}
 		const FName GzipFormat(TEXT("Gzip"));
 		const int32 CompressedCapacity = FCompression::CompressMemoryBound(GzipFormat, JsonBytes);
 		if (CompressedCapacity <= 0)
@@ -172,6 +241,11 @@ namespace
 		}
 		Compressed.SetNum(CompressedBytes, EAllowShrinking::No);
 
+		if (IsSuperseded())
+		{
+			OutFailure = TEXT("provider-metadata-export-superseded");
+			return false;
+		}
 		const FString Directory = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AngelscriptAutoBind"), TEXT("Mcp"));
 		const FString Path = FPaths::Combine(Directory, TEXT("runtime-api-metadata-v1.json.gz"));
 		if (!IFileManager::Get().MakeDirectory(*Directory, true))
@@ -208,6 +282,7 @@ class FAngelscriptAutoBindMcpProviderModule final : public FDefaultModuleImpl
 
 	virtual void StartupModule() override
     {
+        AsyncExportState = MakeShared<FAsyncMetadataExportState>();
         if (AngelscriptAutoBind::Mcp::FApiTierPolicy().IsConfigured())
         {
             if (!FAngelscriptManager::IsInitialized())
@@ -232,10 +307,22 @@ class FAngelscriptAutoBindMcpProviderModule final : public FDefaultModuleImpl
         if (!CatalogRegistration->TryRegister()) CatalogRegistration.Reset();
         else bCatalogRegistrationActive = true;
 #endif
+		EnsureCatalogReadyForMcpCall = [this]()
+		{
+			if (!AngelscriptAutoBind::Mcp::FApiCatalogProvider::Get().GetSnapshot().bReady
+				&& FAngelscriptManager::bIsInitialCompileFinished)
+			{
+				RefreshAfterCompile(0.0f);
+			}
+		};
 		FAngelscriptAutoBindMcpProviderModule::PreCompileHandle =
 			FAngelscriptCodeModule::GetPreCompile().AddLambda([bNeedsNativeBootstrap]()
 			{
 				using namespace AngelscriptAutoBind::Mcp;
+				if (ShouldDeferStartupExport())
+				{
+					return;
+				}
 				FApiCatalogProvider::Get().BeginRefresh();
 				if (bNeedsNativeBootstrap && !FAngelscriptManager::bIsInitialCompileFinished
 					&& !IFileManager::Get().FileExists(*(FPaths::ProjectSavedDir()
@@ -255,29 +342,46 @@ class FAngelscriptAutoBindMcpProviderModule final : public FDefaultModuleImpl
 			});
 		FAngelscriptAutoBindMcpProviderModule::PostCompileHandle =
 			FAngelscriptCodeModule::GetPostCompile().AddRaw(
-				this, &FAngelscriptAutoBindMcpProviderModule::QueueRefreshAfterCompile);
+				this, &FAngelscriptAutoBindMcpProviderModule::OnPostCompile);
 		FAngelscriptAutoBindMcpProviderModule::ReloadErrorHandle =
-			FAngelscriptCodeModule::GetReloadHadErrors().AddLambda([]()
+			FAngelscriptCodeModule::GetReloadHadErrors().AddLambda([bNeedsNativeBootstrap]()
 			{
 				AngelscriptAutoBind::Mcp::FApiCatalogProvider::Get().RecordFailedReload(
 					TEXT("Angelscript reported a failed reload; the last successful API snapshot remains active"));
+				// 首次启动编译失败时兜底导出原生目录，保障外部 AutoBind 恢复工具可用。
+				// Fallback native catalog export when initial startup compilation fails so AutoBind recovery remains functional.
+				if (bNeedsNativeBootstrap && !FAngelscriptManager::bIsInitialCompileFinished
+					&& !IFileManager::Get().FileExists(*(FPaths::ProjectSavedDir()
+						/ TEXT("AngelscriptAutoBind/Mcp/runtime-api-metadata-v1.json.gz"))))
+				{
+					AngelscriptAutoBind::Mcp::FApiCatalogReadView NativeView;
+					FString Failure;
+					if (AngelscriptAutoBind::Mcp::CollectNativeBootstrapSnapshot(NativeView.Current))
+					{
+						WriteProviderMetadataSnapshot(NativeView, Failure, true);
+					}
+				}
 			});
 
-		AngelscriptAutoBind::Mcp::FApiCatalogProvider::Get().BeginRefresh();
 		PollHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([this, NextPoll = 0.0](float) mutable
 		{
 			if (FPlatformTime::Seconds() >= NextPoll)
 			{
-				auto& Provider = AngelscriptAutoBind::Mcp::FApiCatalogProvider::Get();
 				if (!bInitialRefreshQueued && FAngelscriptManager::bIsInitialCompileFinished)
 				{
 					bInitialRefreshQueued = true;
-					const AngelscriptAutoBind::Mcp::FApiCatalogSnapshot Current = Provider.GetSnapshot();
-					UE_LOG(LogAngelscriptAutoBindMcp, Display,
-						TEXT("Initial FApiCatalogProvider refresh check: ready=%d snapshot=%s diagnostic=%s"),
-						Current.bReady, *Current.SnapshotId, *Current.Diagnostic);
-					// A ready in-memory catalog does not imply that its final projection was written.
-					QueueRefreshAfterCompile();
+					if (ShouldDeferStartupExport())
+					{
+						const float IdleDelay = CVarAutoBindMcpStartupIdleDelaySeconds.GetValueOnGameThread();
+						if (IdleDelay > 0.0f)
+						{
+							QueueRefreshAfterCompile(IdleDelay);
+						}
+					}
+					else
+					{
+						QueueRefreshAfterCompile(0.0f);
+					}
 				}
 				AngelscriptAutoBind::Mcp::FApiCatalogProvider::RefreshIncrementalCatalogs();
 				NextPoll = FPlatformTime::Seconds() + 1.0;
@@ -288,12 +392,29 @@ class FAngelscriptAutoBindMcpProviderModule final : public FDefaultModuleImpl
 			TEXT("MCP API provider subscribed to AngelScript compilation lifecycle"));
 		if (FAngelscriptManager::bIsInitialCompileFinished)
 		{
-			QueueRefreshAfterCompile();
+			bInitialRefreshQueued = true;
+			const float InitialDelay = ShouldDeferStartupExport()
+				? CVarAutoBindMcpStartupIdleDelaySeconds.GetValueOnGameThread()
+				: 0.0f;
+			if (!ShouldDeferStartupExport() || InitialDelay > 0.0f)
+			{
+				QueueRefreshAfterCompile(InitialDelay);
+			}
 		}
 	}
 
 	virtual void ShutdownModule() override
     {
+        EnsureCatalogReadyForMcpCall = nullptr;
+        if (AsyncExportState.IsValid())
+        {
+            AsyncExportState->bShuttingDown.Store(true);
+        }
+        if (PendingExportFuture.IsValid())
+        {
+            PendingExportFuture.Wait();
+            PendingExportFuture.Reset();
+        }
         if (OriginCapture.IsValid())
         {
             AngelscriptCoreExtensionPoints::DisableRegistrationOriginCapture(OriginCapture);
@@ -340,19 +461,40 @@ class FAngelscriptAutoBindMcpProviderModule final : public FDefaultModuleImpl
 		}
 	}
 
-	void QueueRefreshAfterCompile()
+	void OnPostCompile()
+	{
+		// 首次启动编译完成后走空闲延后，后续交互期热重载立即刷新。
+		// Defer the initial post-compile export until idle; hot reloads afterward refresh immediately.
+		const bool bDeferInitial = !bHasCompletedInitialRefresh && ShouldDeferStartupExport();
+		const float DelaySeconds = bDeferInitial
+			? CVarAutoBindMcpStartupIdleDelaySeconds.GetValueOnGameThread()
+			: 0.0f;
+		if (bDeferInitial && DelaySeconds <= 0.0f)
+		{
+			return;
+		}
+		QueueRefreshAfterCompile(DelaySeconds);
+	}
+
+	void QueueRefreshAfterCompile(float DelaySeconds = 0.0f)
 	{
 		if (DeferredRefreshHandle.IsValid())
 		{
 			return;
 		}
 		DeferredRefreshHandle = FTSTicker::GetCoreTicker().AddTicker(
-			FTickerDelegate::CreateRaw(this, &FAngelscriptAutoBindMcpProviderModule::RefreshAfterCompile), 0.0f);
+			FTickerDelegate::CreateRaw(this, &FAngelscriptAutoBindMcpProviderModule::RefreshAfterCompile),
+			FMath::Max(0.0f, DelaySeconds));
 	}
 
 	bool RefreshAfterCompile(float DeltaSeconds)
 	{
-		DeferredRefreshHandle.Reset();
+		if (DeferredRefreshHandle.IsValid())
+		{
+			FTSTicker::GetCoreTicker().RemoveTicker(DeferredRefreshHandle);
+			DeferredRefreshHandle.Reset();
+		}
+		bHasCompletedInitialRefresh = true;
 		auto& Provider = AngelscriptAutoBind::Mcp::FApiCatalogProvider::Get();
 		Provider.BeginRefresh();
 		const bool bRefreshSucceeded = Provider.Refresh(true, false);
@@ -368,11 +510,35 @@ class FAngelscriptAutoBindMcpProviderModule final : public FDefaultModuleImpl
 		{
 			UE_LOG(LogAngelscriptAutoBindMcp, Display,
 				TEXT("FApiCatalogProvider refresh succeeded: snapshot=%s"), *Snapshot.SnapshotId);
-			FString MetadataFailure;
-			if (!WriteProviderMetadataSnapshot(Provider.GetReadView(), MetadataFailure))
+			AngelscriptAutoBind::Mcp::FApiCatalogReadView ReadView = Provider.GetReadView();
+			if (!ShouldDeferStartupExport())
 			{
-				UE_LOG(LogAngelscriptAutoBindMcp, Warning,
-					TEXT("Provider metadata snapshot export failed: %s"), *MetadataFailure);
+				FString MetadataFailure;
+				if (!WriteProviderMetadataSnapshot(ReadView, MetadataFailure))
+				{
+					UE_LOG(LogAngelscriptAutoBindMcp, Warning,
+						TEXT("Provider metadata snapshot export failed: %s"), *MetadataFailure);
+				}
+			}
+			else if (AsyncExportState.IsValid())
+			{
+				const uint64 ExportGen = ++AsyncExportState->Generation;
+				if (PendingExportFuture.IsValid())
+				{
+					PendingExportFuture.Wait();
+					PendingExportFuture.Reset();
+				}
+				TSharedRef<FAsyncMetadataExportState> StateRef = AsyncExportState.ToSharedRef();
+				PendingExportFuture = Async(EAsyncExecution::ThreadPool, [View = MoveTemp(ReadView), StateRef, ExportGen]()
+				{
+					FString MetadataFailure;
+					if (!WriteProviderMetadataSnapshot(View, MetadataFailure, false, StateRef, ExportGen)
+						&& MetadataFailure != TEXT("provider-metadata-export-superseded"))
+					{
+						UE_LOG(LogAngelscriptAutoBindMcp, Warning,
+							TEXT("Async provider metadata snapshot export failed: %s"), *MetadataFailure);
+					}
+				});
 			}
 		}
 		AngelscriptAutoBind::Mcp::FApiCatalogProvider::RefreshIncrementalCatalogs();
@@ -385,6 +551,9 @@ class FAngelscriptAutoBindMcpProviderModule final : public FDefaultModuleImpl
 	FDelegateHandle OriginCapture;
 	FTSTicker::FDelegateHandle PollHandle;
 	bool bInitialRefreshQueued = false;
+	bool bHasCompletedInitialRefresh = false;
+	TSharedPtr<FAsyncMetadataExportState> AsyncExportState;
+	TFuture<void> PendingExportFuture;
 	FDelegateHandle PreCompileHandle;
 	FDelegateHandle PostCompileHandle;
 	FDelegateHandle ReloadErrorHandle;
