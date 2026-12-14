@@ -79,7 +79,7 @@ static void RestoreScriptBlueprintDefaultProperties(
 		|| BlueprintDefault == nullptr || !BlueprintClass->IsChildOf(Anchor)
 		|| BlueprintClass->HasAnyClassFlags(CLASS_NewerVersionExists)
 		|| BlueprintDefault->GetClass() != BlueprintClass
-		|| !BlueprintDefault->HasAnyFlags(RF_ClassDefaultObject)
+		|| !BlueprintDefault->IsTemplate()
 		|| BlueprintDefault->HasAnyFlags(RF_NeedLoad | RF_NeedInitialization))
 	{
 		return;
@@ -2801,9 +2801,14 @@ void UASClass::StaticObjectConstructor(const FObjectInitializer& Initializer)
 		{
 			BlueprintClass = nullptr;
 		}
-		UObject* BlueprintDefault = BlueprintClass != nullptr
-			? BlueprintClass->GetDefaultObject(false)
-			: nullptr;
+		// 内联蓝图对象的配置来自拥有者的子对象模板，而非脚本类的 CDO。
+		// An inline Blueprint object inherits its owner's subobject template, not the script class CDO.
+		UObject* BlueprintDefault = BlueprintClass != nullptr ? BlueprintClass->GetDefaultObject(false) : nullptr;
+		if (UObject* Template = Initializer.GetArchetype(); BlueprintClass && Template
+			&& Template->GetClass() == BlueprintClass && Template->IsTemplate() && !Object->HasAnyFlags(RF_ClassDefaultObject))
+		{
+			BlueprintDefault = Template;
+		}
 		// Object construction runs after stock property initialization.
 		SoloASBridge::Compat::AddActorPostInitCallback(
             const_cast<FObjectInitializer&>(Initializer), Object, Class,
