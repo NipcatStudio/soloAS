@@ -2845,11 +2845,39 @@ void UASClass::StaticObjectConstructor(const FObjectInitializer& Initializer)
 					return;
 				}
 
+				// UE 已实例化内联子对象；脚本构造会重置容器，不能从 CDO 回填模板指针。
+				// Preserve UE's instanced subobjects across script construction, not the template pointers on the CDO.
+				TArray<TPair<FProperty*, void*>, TInlineAllocator<2>> InstancedDefaults;
+				UObject* ScriptDefault = Anchor->GetDefaultObject(false);
+				if (BlueprintDefault && ScriptDefault && !Object->IsTemplate() && Anchor->HasAnyClassFlags(CLASS_HasInstancedReference))
+				{
+					for (FProperty* Property = Anchor->PropertyLink; Property; Property = Property->PropertyLinkNext)
+					{
+						if (!Property->HasAnyPropertyFlags(CPF_ContainsInstancedReference)
+							|| Property->HasAnyPropertyFlags(CPF_Transient | CPF_DuplicateTransient | CPF_NonPIEDuplicateTransient | CPF_Config | CPF_GlobalConfig)
+							|| !HasAngelscriptPropertyTrait(Property, EAngelscriptPropertyTrait::RuntimeGenerated)
+							|| !Property->ContainsInstancedObjectProperty()
+							|| Property->Identical_InContainer(BlueprintDefault, ScriptDefault))
+						{
+							continue;
+						}
+						void* Value = Property->ContainerPtrToValuePtr<void>(Object);
+						void* Saved = Property->AllocateAndInitializeValue();
+						Property->CopyCompleteValue(Saved, Value);
+						Property->DestroyValue(Value);
+						InstancedDefaults.Emplace(Property, Saved);
+					}
+				}
 				ExecuteConstructFunction(Object, Anchor);
 
 				if (bApplyDefaults)
 					ExecuteDefaultsFunctions(Object, Anchor);
 
+				for (const auto& Saved : InstancedDefaults)
+				{
+					Saved.Key->CopyCompleteValue(Saved.Key->ContainerPtrToValuePtr<void>(Object), Saved.Value);
+					Saved.Key->DestroyAndFreeValue(Saved.Value);
+				}
 				RestoreScriptBlueprintDefaultProperties(Object, Anchor, BlueprintClass, BlueprintDefault);
 
 				AngelscriptRuntimeGcMirror::TrackRuntimeObjectWithMirror(
