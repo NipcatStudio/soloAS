@@ -69,45 +69,42 @@ static_assert(STRUCT_OFFSET(UASClass, StockUberGraphFramePointerProperty)
 UObject* UASClass::OverrideConstructingObject = nullptr;
 
                                                                                                                            
-static void RestoreScriptBlueprintDefaultProperties(
-	UObject* Object,
-	UASClass* Anchor,
-	UBlueprintGeneratedClass* BlueprintClass,
-	UObject* BlueprintDefault)
+// UE 按原生 CDO 计算快速复制列表。蓝图把脚本改过的原生值改回原值时，列表会漏掉它。
+// UE diffs its fast copy list against the native CDO, missing Blueprint resets of script-modified native values.
+static void ApplyNativeBlueprintOverrides(const FObjectInitializer& Initializer, UASClass* Anchor)
 {
-	if (Object == nullptr || Anchor == nullptr || BlueprintClass == nullptr
-		|| BlueprintDefault == nullptr || !BlueprintClass->IsChildOf(Anchor)
-		|| BlueprintClass->HasAnyClassFlags(CLASS_NewerVersionExists)
-		|| BlueprintDefault->GetClass() != BlueprintClass
-		|| !BlueprintDefault->IsTemplate()
-		|| BlueprintDefault->HasAnyFlags(RF_NeedLoad | RF_NeedInitialization))
-	{
+	UObject* Object = Initializer.GetObj();
+	UBlueprintGeneratedClass* BlueprintClass = Cast<UBlueprintGeneratedClass>(Object->GetClass());
+	if (!BlueprintClass || Object->HasAnyFlags(RF_ClassDefaultObject)
+		|| BlueprintClass->HasAnyClassFlags(CLASS_NewerVersionExists))
 		return;
-	}
-	// Stock InitProperties has already copied this initialized template before
-	// the script constructor runs. Pending PostLoad alone does not invalidate
-	// those values; rejecting them here loses Blueprint container defaults.
-	UObject* ParentDefault = Anchor->GetDefaultObject(false);
-	if (ParentDefault == nullptr
-		|| ParentDefault->HasAnyFlags(RF_NeedLoad | RF_NeedPostLoad | RF_NeedInitialization))
-	{
+
+	UObject* BlueprintDefault = BlueprintClass->GetDefaultObject(false);
+	UObject* ScriptDefault = Anchor->GetDefaultObject(false);
+	if (!BlueprintDefault || !ScriptDefault || BlueprintDefault->GetClass() != BlueprintClass
+		|| (Initializer.GetArchetype() && Initializer.GetArchetype() != BlueprintDefault)
+		|| BlueprintDefault->HasAnyFlags(RF_NeedLoad | RF_NeedInitialization)
+		|| ScriptDefault->HasAnyFlags(RF_NeedLoad | RF_NeedPostLoad | RF_NeedInitialization))
 		return;
-	}
-	for (FProperty* Property = Anchor->PropertyLink; Property; Property = Property->PropertyLinkNext)
+
+	// 非 CDO 模板和脚本字段由 UE 完整复制；子对象指针只允许在实例化之前参与复制。
+	// UE fully copies non-CDO templates and script fields. Never copy template pointers after instancing.
+	for (FProperty* Property = Anchor->CodeSuperClass->PropertyLink; Property; Property = Property->PropertyLinkNext)
 	{
-		const bool bRuntimeTransient = Property->HasAnyPropertyFlags(
-			CPF_Transient | CPF_DuplicateTransient | CPF_NonPIEDuplicateTransient
-			| CPF_Config | CPF_GlobalConfig);
-		// A Blueprint override is a value delta from the script CDO, regardless
-		// of whether the property was declared by script or a native ancestor.
-		// Equal values are inherited defaults and must not undo script defaults.
-		if (!SoloASBridge::Compat::IsPropertyInContainer(Property, Anchor) || bRuntimeTransient
-			|| Property->Identical_InContainer(BlueprintDefault, ParentDefault)
-			|| Property->ContainsInstancedObjectProperty())
-		{
+		if (Property->HasAnyPropertyFlags(CPF_Transient | CPF_DuplicateTransient | CPF_NonPIEDuplicateTransient
+			| CPF_Config | CPF_GlobalConfig)
+			|| (Property->HasAnyPropertyFlags(CPF_InstancedReference) && !Property->HasAnyPropertyFlags(CPF_PersistentInstance))
+			|| !SoloASBridge::Compat::IsPropertyInContainer(Property, Anchor))
 			continue;
+		for (int32 Index = 0; Index < Property->ArrayDim; ++Index)
+		{
+			if (!Property->Identical_InContainer(BlueprintDefault, ScriptDefault, Index)
+				&& !Property->Identical_InContainer(Object, BlueprintDefault, Index))
+			{
+				Property->CopySingleValue(Property->ContainerPtrToValuePtr<void>(Object, Index),
+					Property->ContainerPtrToValuePtr<void>(BlueprintDefault, Index));
+			}
 		}
-		Property->CopyCompleteValue_InContainer(Object, BlueprintDefault);
 	}
 }
                                                                                                                          
@@ -1322,7 +1319,6 @@ EStructPropertyLinkFlags UASClass::GetPropertyLinkFlags(UStruct* ContainerStruct
 // SOLOAS-COMPAT-END
                                                                                                                      
                                                                                                                   
-static thread_local UObject* ConstructingScriptClassDefaultObject = nullptr;
 
 UObject* UASClass::CreateDefaultObject()
 {
@@ -1368,7 +1364,6 @@ UObject* UASClass::CreateDefaultObject()
 			reinterpret_cast<const uint8*>(&Delegate) - reinterpret_cast<const uint8*>(DefaultObject));
 	}
 	{
-		TGuardValue<UObject*> ConstructionScope(ConstructingScriptClassDefaultObject, DefaultObject);
 		// UE-AS fork CreateDefaultObject excludes script CDOs from InitializeProperties.
 		// Native and script constructors run once; the initializer still owns
 		// config loading, subobject initialization, PostInitProperties and tracking.
@@ -2489,7 +2484,9 @@ void UASClass::StaticActorConstructor(const FObjectInitializer& Initializer)
 	// As in the fork, a Blueprint class object runs the script construction and defaults here, and Stock then copies
 	// its Blueprint archetype and templates over them. A script class object applies its defaults after Stock property
 	// initialization, which copies the values of its script class defaults over it where the fork copies nothing.
-	const bool bScriptClassObject = Cast<UASClass>(Object->GetClass()) != nullptr;
+	const bool bScriptClassObject = Cast<UASClass>(Object->GetClass()) != nullptr
+		&& (!Initializer.GetArchetype() || Initializer.GetArchetype() == Class->GetDefaultObject(false)
+			|| Object->HasAnyFlags(RF_ClassDefaultObject));
 	if (bRemovedScriptClass)
 	{
 		if (!bIsScriptAllocation)
@@ -2510,45 +2507,23 @@ void UASClass::StaticActorConstructor(const FObjectInitializer& Initializer)
 	}
                                                                                                                  
                                                                                                            
-	if (bRemovedScriptClass && !bIsScriptAllocation)
+	if (!bIsScriptAllocation)
 	{
-		// Untracked: such an object never uses a script type. Default subobjects are reinitialized after this.
-		RecordRemovedClassConstruction(Object);
-		UBlueprintGeneratedClass* BlueprintClass = Cast<UBlueprintGeneratedClass>(Object->GetClass());
-		UObject* BlueprintDefault = BlueprintClass != nullptr ? BlueprintClass->GetDefaultObject(false) : nullptr;
+		ApplyNativeBlueprintOverrides(Initializer, Class);
+		if (bRemovedScriptClass)
+			RecordRemovedClassConstruction(Object);
 		SoloASBridge::Compat::AddActorPostInitCallback(
-            const_cast<FObjectInitializer&>(Initializer), Object, Class,
-			[Object, Class, bApplyDefaults, bScriptClassObject, BlueprintClass, BlueprintDefault]()
-			{
-				RelinkDefaultComponentProperties(CastChecked<AActor>(Object), Class);
-				if (bApplyDefaults)
-				{
-					FAngelscriptExecutionReadScope PostInitTypeLifetimeScope;
-					if (bScriptClassObject)
-						ExecuteDefaultsFunctions(Object, Class);
-					RestoreScriptBlueprintDefaultProperties(Object, Class, BlueprintClass, BlueprintDefault);
-				}
-			});
-	}
-	else if (!bIsScriptAllocation)
-	{
-		// Stock lists the native properties an ordinary Blueprint instance copies against the first native ancestor;
-		// the fork lists them against the script parent. Its deltas from the script defaults are copied after Stock.
-		UBlueprintGeneratedClass* BlueprintClass = Cast<UBlueprintGeneratedClass>(Object->GetClass());
-		if (BlueprintClass != nullptr && (!BlueprintClass->IsChildOf(Class) || Object->HasAnyFlags(RF_ClassDefaultObject)
-			|| BlueprintClass->GetClass() == USoloASScriptBlueprintGeneratedClass::StaticClass()))
-		{
-			BlueprintClass = nullptr;
-		}
-		UObject* BlueprintDefault = BlueprintClass != nullptr
-			? BlueprintClass->GetDefaultObject(false)
-			: nullptr;
-		// Actor construction runs after stock property initialization.
-		SoloASBridge::Compat::AddActorPostInitCallback(
-            const_cast<FObjectInitializer&>(Initializer), Object, Class,
-			[Object, bApplyDefaults, bScriptClassObject, BlueprintClass, BlueprintDefault]()
+			const_cast<FObjectInitializer&>(Initializer), Object, Class,
+			[Object, Class, bApplyDefaults, bScriptClassObject, bRemovedScriptClass]()
 			{
 				FAngelscriptExecutionReadScope PostInitTypeLifetimeScope;
+				if (bRemovedScriptClass)
+				{
+					RelinkDefaultComponentProperties(CastChecked<AActor>(Object), Class);
+					if (bApplyDefaults && bScriptClassObject)
+						ExecuteDefaultsFunctions(Object, Class);
+					return;
+				}
 				UASClass* Anchor = GetFirstASClass(Object);
 				asITypeInfo* Type =
 					GetAngelscriptClassScriptType(Anchor);
@@ -2568,11 +2543,51 @@ void UASClass::StaticActorConstructor(const FObjectInitializer& Initializer)
 				RelinkDefaultComponentProperties(CastChecked<AActor>(Object), Anchor);
 				if (bApplyDefaults && bScriptClassObject)
 					ExecuteDefaultsFunctions(Object, Anchor);
-				RestoreScriptBlueprintDefaultProperties(Object, Anchor, BlueprintClass, BlueprintDefault);
 				AngelscriptRuntimeGcMirror::TrackRuntimeObjectWithMirror(Object, Type);
 			});
 	}
                                                                                                          
+}
+
+// 构造只执行一次。由 UE 在随后复制实际模板并实例化整个子对象图，包括蓝图 CDO 和 SCS 模板。
+// Construct once, then let UE copy the actual template and instance its graph, including Blueprint CDOs and SCS templates.
+static void ConstructScriptFields(const FObjectInitializer& Initializer, UASClass* Class, bool bApplyDefaults,
+	bool bRemovedScriptClass, bool bDeferDefaults)
+{
+	UObject* Object = Initializer.GetObj();
+	if (bRemovedScriptClass)
+	{
+		ConstructRemovedRuntimeScriptFields(Object, Class);
+		if (bApplyDefaults)
+			ExecuteDefaultsFunctions(Object, Class);
+		RecordRemovedClassConstruction(Object);
+		return;
+	}
+
+	if (!Class->ScriptTypePtr)
+		return;
+
+	new(Object) asCScriptObject(static_cast<asCObjectType*>(Class->ScriptTypePtr));
+	ExecuteConstructFunction(Object, Class);
+	if (bApplyDefaults && !bDeferDefaults)
+		ExecuteDefaultsFunctions(Object, Class);
+	ApplyNativeBlueprintOverrides(Initializer, Class);
+
+	SoloASBridge::Compat::AddActorPostInitCallback(const_cast<FObjectInitializer&>(Initializer), Object, Class,
+		[Object, bRunDefaults = bApplyDefaults && bDeferDefaults]()
+		{
+			FAngelscriptExecutionReadScope PostInitTypeLifetimeScope;
+			UASClass* Anchor = UASClass::GetFirstASClass(Object);
+			asITypeInfo* Type = GetAngelscriptClassScriptType(Anchor);
+			if (!Anchor || !Type || Type->GetUserData() != Anchor)
+			{
+				checkf(false, TEXT("Runtime post-init script identity changed."));
+				return;
+			}
+			if (bRunDefaults)
+				ExecuteDefaultsFunctions(Object, Anchor);
+			AngelscriptRuntimeGcMirror::TrackRuntimeObjectWithMirror(Object, Type);
+		});
 }
 
 void UASClass::StaticComponentConstructor(const FObjectInitializer& Initializer)
@@ -2593,7 +2608,6 @@ void UASClass::StaticComponentConstructor(const FObjectInitializer& Initializer)
 		UE_LOG(Angelscript, Fatal, TEXT("ASR-CONSTRUCTION-TYPE-NOT-READY: %s"), *Object->GetPathName());
 	}
                                                                                                                            
-	asCObjectType* ScriptType = (asCObjectType*)Class->ScriptTypePtr;
 	UActorComponent* Component = (UActorComponent*)Object;
 
 #if AS_CAN_HOTRELOAD
@@ -2608,100 +2622,15 @@ void UASClass::StaticComponentConstructor(const FObjectInitializer& Initializer)
 	Component->PrimaryComponentTick.bCanEverTick = Class->bCanEverTick;
 	Component->PrimaryComponentTick.bStartWithTickEnabled = Class->bStartWithTickEnabled;
 
+	const bool bBlueprintCarrierDefaults = Class->VerifiedBlueprintAncestry.Num() != 0
+		&& Object->GetClass() == Class && (Object->HasAnyFlags(RF_ClassDefaultObject)
+			|| !Initializer.GetArchetype() || Initializer.GetArchetype() == Class->GetDefaultObject(false));
+
 	// Construct the C++ part of the angelscript scriptobject
 	const bool bIsScriptAllocation = CurrentObjectInitializers.Num() != 0 && CurrentObjectInitializers.Last().GetObj() == Object;
 
-	if (!bIsScriptAllocation && ScriptType != nullptr)
-		new(Object) asCScriptObject(ScriptType);
-
-                                                                                                                                   
-#if 0
-                                                                                                                                 
-	// Call the script constructor function
 	if (!bIsScriptAllocation)
-		ExecuteConstructFunction(Object, Class);
-
-	// Apply any default statements to the object
-	if (bApplyDefaults && !bIsScriptAllocation)
-		ExecuteDefaultsFunctions(Object, Class);
-                                                                                                                        
-#endif
-                                                                                                                      
-                                                                                                                       
-	const bool bConstructedBeforePropertyInit = !bIsScriptAllocation
-		&& (ConstructingScriptClassDefaultObject == Object
-			|| Cast<UASClass>(Object->GetClass()) != nullptr
-			|| Object->GetClass()->GetClass() == USoloASScriptBlueprintGeneratedClass::StaticClass());
-	if (bRemovedScriptClass)
-	{
-		if (!bIsScriptAllocation)
-		{
-			ConstructRemovedRuntimeScriptFields(Object, Class);
-			// As in the fork, the defaults of surviving script ancestors still apply; the removed class has none.
-			if (bApplyDefaults)
-				ExecuteDefaultsFunctions(Object, Class);
-		}
-	}
-	else if (bConstructedBeforePropertyInit)
-	{
-		ExecuteConstructFunction(Object, Class);
-		if (bApplyDefaults)
-			ExecuteDefaultsFunctions(Object, Class);
-	}
-                                                                                                                     
-                                                                                                               
-	if (bRemovedScriptClass && !bIsScriptAllocation)
-	{
-		// Untracked: such an object never uses a script type.
-		RecordRemovedClassConstruction(Object);
-	}
-	else if (!bIsScriptAllocation)
-	{
-		UBlueprintGeneratedClass* BlueprintClass = Cast<UBlueprintGeneratedClass>(Object->GetClass());
-		if (BlueprintClass != nullptr && !BlueprintClass->IsChildOf(Class))
-		{
-			BlueprintClass = nullptr;
-		}
-		UObject* BlueprintDefault = BlueprintClass != nullptr
-			? BlueprintClass->GetDefaultObject(false)
-			: nullptr;
-		// Component construction runs after stock property initialization.
-		SoloASBridge::Compat::AddActorPostInitCallback(
-            const_cast<FObjectInitializer&>(Initializer), Object, Class,
-			[Object, bApplyDefaults, bConstructedBeforePropertyInit, BlueprintClass, BlueprintDefault]()
-			{
-				FAngelscriptExecutionReadScope PostInitTypeLifetimeScope;
-				UASClass* Anchor = GetFirstASClass(Object);
-				asITypeInfo* Type =
-					GetAngelscriptClassScriptType(Anchor);
-				const bool bCurrentScriptIdentity = Anchor != nullptr
-					&& Type != nullptr
-					&& Type->GetUserData() == Anchor;
-				checkf(
-					bCurrentScriptIdentity,
-					TEXT("Runtime post-init script identity changed.")
-				);
-				if (!bCurrentScriptIdentity)
-				{
-					return;
-				}
-				if (bConstructedBeforePropertyInit)
-				{
-					AngelscriptRuntimeGcMirror::TrackRuntimeObjectWithMirror(Object, Type);
-					return;
-				}
-
-				ExecuteConstructFunction(Object, Anchor);
-
-				if (bApplyDefaults)
-					ExecuteDefaultsFunctions(Object, Anchor);
-
-				RestoreScriptBlueprintDefaultProperties(Object, Anchor, BlueprintClass, BlueprintDefault);
-
-				AngelscriptRuntimeGcMirror::TrackRuntimeObjectWithMirror(
-					Object, Type);
-			});
-	}
+		ConstructScriptFields(Initializer, Class, bApplyDefaults, bRemovedScriptClass, bBlueprintCarrierDefaults);
                                                                                                              
 }
 
@@ -2724,9 +2653,9 @@ void UASClass::StaticObjectConstructor(const FObjectInitializer& Initializer)
 		UE_LOG(Angelscript, Fatal, TEXT("ASR-CONSTRUCTION-TYPE-NOT-READY: %s"), *Object->GetPathName());
 	}
                                                                                                                         
-	asCObjectType* ScriptType = (asCObjectType*)Class->ScriptTypePtr;
-                                                                                                           
-	const bool bBlueprintCarrierDefaults = Class->VerifiedBlueprintAncestry.Num() != 0;
+	const bool bBlueprintCarrierDefaults = Class->VerifiedBlueprintAncestry.Num() != 0
+		&& Object->GetClass() == Class && (Object->HasAnyFlags(RF_ClassDefaultObject)
+			|| !Initializer.GetArchetype() || Initializer.GetArchetype() == Class->GetDefaultObject(false));
                                                                                                          
 
 #if AS_CAN_HOTRELOAD
@@ -2742,148 +2671,8 @@ void UASClass::StaticObjectConstructor(const FObjectInitializer& Initializer)
 	// Construct the C++ part of the angelscript scriptobject
 	const bool bIsScriptAllocation = CurrentObjectInitializers.Num() != 0 && CurrentObjectInitializers.Last().GetObj() == Object;
 
-	if (!bIsScriptAllocation && ScriptType != nullptr)
-		new(Object) asCScriptObject(ScriptType);
-
-                                                                                                                                
-#if 0
-                                                                                                                              
-	// Call the script constructor function
 	if (!bIsScriptAllocation)
-		ExecuteConstructFunction(Object, Class);
-
-	// Apply any default statements to the object
-	if (bApplyDefaults && !bIsScriptAllocation)
-		ExecuteDefaultsFunctions(Object, Class);
-                                                                                                                     
-#endif
-                                                                                                                   
-                                                                                                                    
-	const bool bConstructedBeforePropertyInit = !bIsScriptAllocation
-		&& (ConstructingScriptClassDefaultObject == Object
-			|| Cast<UASClass>(Object->GetClass()) != nullptr
-			|| Object->GetClass()->GetClass() == USoloASScriptBlueprintGeneratedClass::StaticClass());
-	if (bRemovedScriptClass)
-	{
-		if (!bIsScriptAllocation)
-		{
-			ConstructRemovedRuntimeScriptFields(Object, Class);
-			// As in the fork, the defaults of surviving script ancestors still apply; the removed class has none.
-			if (bApplyDefaults)
-				ExecuteDefaultsFunctions(Object, Class);
-		}
-	}
-	else if (bConstructedBeforePropertyInit)
-	{
-		ExecuteConstructFunction(Object, Class);
-                                                                                                                  
-                                                                                                           
-		if (bApplyDefaults && !bBlueprintCarrierDefaults)
-                                                                                                         
-                                                                                                                         
-			ExecuteDefaultsFunctions(Object, Class);
-	}
-                                                                                                                       
-                                                                                                            
-	if (bRemovedScriptClass && !bIsScriptAllocation)
-	{
-		// Untracked: such an object never uses a script type.
-		RecordRemovedClassConstruction(Object);
-	}
-	else if (!bIsScriptAllocation)
-	{
-		if (ScriptType == nullptr)
-		{
-			return;
-		}
-		UBlueprintGeneratedClass* BlueprintClass = Cast<UBlueprintGeneratedClass>(Object->GetClass());
-		if (BlueprintClass != nullptr && !BlueprintClass->IsChildOf(Class))
-		{
-			BlueprintClass = nullptr;
-		}
-		// 内联蓝图对象的配置来自拥有者的子对象模板，而非脚本类的 CDO。
-		// An inline Blueprint object inherits its owner's subobject template, not the script class CDO.
-		UObject* BlueprintDefault = BlueprintClass != nullptr ? BlueprintClass->GetDefaultObject(false) : nullptr;
-		if (UObject* Template = Initializer.GetArchetype(); BlueprintClass && Template
-			&& Template->GetClass() == BlueprintClass && Template->IsTemplate() && !Object->HasAnyFlags(RF_ClassDefaultObject))
-		{
-			BlueprintDefault = Template;
-		}
-		// Object construction runs after stock property initialization.
-		SoloASBridge::Compat::AddActorPostInitCallback(
-            const_cast<FObjectInitializer&>(Initializer), Object, Class,
-                                                                                                          
-                                                                                                           
-			[Object, bApplyDefaults, bConstructedBeforePropertyInit, BlueprintClass, BlueprintDefault, bBlueprintCarrierDefaults]()
-                                                                                                         
-                                                                                                                 
-			{
-				FAngelscriptExecutionReadScope PostInitTypeLifetimeScope;
-				UASClass* Anchor = GetFirstASClass(Object);
-				asITypeInfo* Type =
-					GetAngelscriptClassScriptType(Anchor);
-				const bool bCurrentScriptIdentity = Anchor != nullptr
-					&& Type != nullptr
-					&& Type->GetUserData() == Anchor;
-				checkf(
-					bCurrentScriptIdentity,
-					TEXT("Runtime post-init script identity changed.")
-				);
-				if (!bCurrentScriptIdentity)
-				{
-					return;
-				}
-				if (bConstructedBeforePropertyInit)
-				{
-                                                                                                               
-                                                                                                           
-					if (bApplyDefaults && bBlueprintCarrierDefaults)
-						ExecuteDefaultsFunctions(Object, Anchor);
-                                                                                                         
-                                                                                                                 
-					AngelscriptRuntimeGcMirror::TrackRuntimeObjectWithMirror(Object, Type);
-					return;
-				}
-
-				// UE 已实例化内联子对象；脚本构造会重置容器，不能从 CDO 回填模板指针。
-				// Preserve UE's instanced subobjects across script construction, not the template pointers on the CDO.
-				TArray<TPair<FProperty*, void*>, TInlineAllocator<2>> InstancedDefaults;
-				UObject* ScriptDefault = Anchor->GetDefaultObject(false);
-				if (BlueprintDefault && ScriptDefault && !Object->IsTemplate() && Anchor->HasAnyClassFlags(CLASS_HasInstancedReference))
-				{
-					for (FProperty* Property = Anchor->PropertyLink; Property; Property = Property->PropertyLinkNext)
-					{
-						if (!Property->HasAnyPropertyFlags(CPF_ContainsInstancedReference)
-							|| Property->HasAnyPropertyFlags(CPF_Transient | CPF_DuplicateTransient | CPF_NonPIEDuplicateTransient | CPF_Config | CPF_GlobalConfig)
-							|| !HasAngelscriptPropertyTrait(Property, EAngelscriptPropertyTrait::RuntimeGenerated)
-							|| !Property->ContainsInstancedObjectProperty()
-							|| Property->Identical_InContainer(BlueprintDefault, ScriptDefault))
-						{
-							continue;
-						}
-						void* Value = Property->ContainerPtrToValuePtr<void>(Object);
-						void* Saved = Property->AllocateAndInitializeValue();
-						Property->CopyCompleteValue(Saved, Value);
-						Property->DestroyValue(Value);
-						InstancedDefaults.Emplace(Property, Saved);
-					}
-				}
-				ExecuteConstructFunction(Object, Anchor);
-
-				if (bApplyDefaults)
-					ExecuteDefaultsFunctions(Object, Anchor);
-
-				for (const auto& Saved : InstancedDefaults)
-				{
-					Saved.Key->CopyCompleteValue(Saved.Key->ContainerPtrToValuePtr<void>(Object), Saved.Value);
-					Saved.Key->DestroyAndFreeValue(Saved.Value);
-				}
-				RestoreScriptBlueprintDefaultProperties(Object, Anchor, BlueprintClass, BlueprintDefault);
-
-				AngelscriptRuntimeGcMirror::TrackRuntimeObjectWithMirror(
-					Object, Type);
-			});
-	}
+		ConstructScriptFields(Initializer, Class, bApplyDefaults, bRemovedScriptClass, bBlueprintCarrierDefaults);
                                                                                                                
 }
 

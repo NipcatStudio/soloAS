@@ -5,6 +5,7 @@
 
 #include "ClassGenerator/ASClass.h"
 #include "Runtime/SoloASObjectPropertyInitialization.h"
+#include "StructUtils/InstancedStruct.h"
 #include "UObject/TextProperty.h"
 #include "UObject/PropertyOptional.h"
 
@@ -72,12 +73,43 @@ void ObserveDelayedFieldOperationForTest(const FStructProperty& Property, const 
 }
 #endif
 
+// FInstancedStruct 的反射字段不含运行时载荷，需让载荷沿用宿主的实例化图。
+// FInstancedStruct hides its payload from the field chain. Instance it in the owner's graph to retain aliases.
+class FScriptStructProperty : public FStructProperty
+{
+public:
+    using FStructProperty::FStructProperty;
+
+    template<typename T>
+    static T OwnerType(void (FStructProperty::*)(void*, const void*, T, FObjectInstancingGraph*));
+    using FOwner = decltype(OwnerType(&FStructProperty::InstanceSubobjects));
+
+    virtual void InstanceSubobjects(void* Data, const void* DefaultData, FOwner InOwner, FObjectInstancingGraph* Graph) override
+    {
+        if (Struct != FInstancedStruct::StaticStruct())
+        {
+            FStructProperty::InstanceSubobjects(Data, DefaultData, InOwner, Graph);
+            return;
+        }
+        for (int32 Index = 0; Index < ArrayDim; ++Index)
+        {
+            auto& Value = static_cast<FInstancedStruct*>(Data)[Index];
+            const UScriptStruct* Type = Value.GetScriptStruct();
+            if (!Type || !(Type->StructFlags & STRUCT_HasInstancedReference))
+                continue;
+            const auto* Defaults = DefaultData ? &static_cast<const FInstancedStruct*>(DefaultData)[Index] : nullptr;
+            const void* Source = Defaults && Defaults->GetScriptStruct() == Type ? Defaults->GetMemory() : nullptr;
+            const_cast<UScriptStruct*>(Type)->InstanceSubobjectTemplates(Value.GetMutableMemory(), Source, Type, InOwner, Graph);
+        }
+    }
+};
+
 template<>
-class TConstructedScriptProperty<FStructProperty> final : public FStructProperty
+class TConstructedScriptProperty<FStructProperty> final : public FScriptStructProperty
 {
 public:
     TConstructedScriptProperty(FFieldVariant Owner, const FName& Name)
-        : FStructProperty(Owner, Name, RF_NoFlags)
+        : FScriptStructProperty(Owner, Name, RF_NoFlags)
     {
         static_assert(sizeof(TConstructedScriptProperty) == sizeof(FStructProperty));
     }
@@ -164,6 +196,8 @@ FProperty* CreateAngelscriptProperty(FFieldClass* PropertyClass, FFieldVariant O
         if (PropertyClass == FSoftClassProperty::StaticClass())
             return new TConstructedScriptProperty<FSoftClassProperty>(Owner, Name);
     }
+    if (PropertyClass == FStructProperty::StaticClass())
+        return new FScriptStructProperty(Owner, Name, RF_NoFlags);
     return CastFieldChecked<FProperty>(PropertyClass->Construct(Owner, Name));
 }
 

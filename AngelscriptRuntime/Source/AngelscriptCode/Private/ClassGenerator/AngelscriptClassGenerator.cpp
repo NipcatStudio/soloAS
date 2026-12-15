@@ -31,6 +31,7 @@
 #include "UObject/UObjectIterator.h"
 #include "UObject/GarbageCollection.h"
 #include "UObject/GarbageCollectionSchema.h"
+#include "UObject/PropertyOptional.h"
 #include "StructUtils/InstancedStruct.h"
 
 #include "Misc/ScopedSlowTask.h"
@@ -3214,7 +3215,8 @@ int32 FAngelscriptClassGenerator::AddClassProperties(TSharedPtr<FAngelscriptClas
 		// CPF_ContainsInstancedReference and our owning UStruct (Class or Struct) must be marked appropriately as well
 		if (FStructProperty* StructProperty = CastField<FStructProperty>(InnerProperty))
 		{
-			if (StructProperty->Struct->StructFlags & STRUCT_HasInstancedReference)
+			if ((StructProperty->Struct->StructFlags & STRUCT_HasInstancedReference)
+				|| StructProperty->Struct == FInstancedStruct::StaticStruct())
 			{
 				// If the struct was contained within a container, that container must be marked as containing references as well
 				if (Property)
@@ -3444,20 +3446,25 @@ int32 FAngelscriptClassGenerator::AddClassProperties(TSharedPtr<FAngelscriptClas
 				}
 				SetProp->ElementProp->SetPropertyFlags( SetProp->GetPropertyFlags() & CPF_PropagateToSetElement );
 			}
+			else if (FOptionalProperty* OptionalProp = CastField<FOptionalProperty>(NewProperty))
+			{
+				BubbleUpInstanceReferenceFlags(OptionalProp, OptionalProp->GetValueProperty());
+				if (PropDesc->bPersistentInstance)
+				{
+					ApplyInstancedPropertyFlags(OptionalProp, OptionalProp->GetValueProperty());
+				}
+			}
 			else if (FStructProperty* StructProperty = CastField<FStructProperty>(NewProperty))
 			{
-				if(PropDesc->bPersistentInstance)
+				BubbleUpInstanceReferenceFlags(nullptr, StructProperty);
+				if (PropDesc->bPersistentInstance)
 				{
 					ApplyInstancedPropertyFlags(StructProperty, nullptr);
 				}
 			}
-			else
+			else if (PropDesc->bPersistentInstance)
 			{
-				BubbleUpInstanceReferenceFlags(nullptr, NewProperty);
-				if (PropDesc->bPersistentInstance)
-				{
-					ApplyInstancedPropertyFlags(nullptr, NewProperty);
-				}
+				ApplyInstancedPropertyFlags(nullptr, NewProperty);
 			}
 
 			// mark as hashable
