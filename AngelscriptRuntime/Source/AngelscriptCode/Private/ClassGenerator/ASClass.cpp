@@ -20,6 +20,8 @@
 #include "Runtime/SoloASBridgeCallableDispatch.h"
 #include "AngelscriptReflectionAdapter.h"
 #include "UObject/EnumProperty.h"
+#include "UObject/GCObject.h"
+#include "Serialization/StructuredArchiveAdapters.h"
 #include "UObject/ObjectKey.h"
 #include "UObject/UObjectHash.h"
                                                                                           
@@ -69,6 +71,114 @@ static_assert(STRUCT_OFFSET(UASClass, StockUberGraphFramePointerProperty)
 UObject* UASClass::OverrideConstructingObject = nullptr;
 
                                                                                                                            
+namespace
+{
+// UE 已完成子对象实例化。移走容器以免脚本再次构造时丢失分配，并在脚本默认值之后归还同一批对象。
+// UE already instanced these values. Move containers out before placement construction and return them after script defaults.
+class FScopedScriptTemplateValues final : public FGCObject
+{
+	struct FValue
+	{
+		FProperty* Property;
+		void* Live;
+		void* Saved;
+	};
+	TArray<FValue, TInlineAllocator<4>> Values;
+
+	static void MoveContainerValue(FProperty* Property, void* Dest, void* Source)
+	{
+		if (auto* Array = CastField<FArrayProperty>(Property))
+			FScriptArrayHelper(Array, Dest).MoveAssign(Source);
+		else if (auto* Map = CastField<FMapProperty>(Property))
+			FScriptMapHelper(Map, Dest).MoveAssign(Source);
+		else if (auto* Set = CastField<FSetProperty>(Property))
+		{
+			FScriptSetHelper Target(Set, Dest);
+			Target.EmptyElements();
+			Target.MoveAssign(Source);
+		}
+		else
+			Property->CopyCompleteValue(Dest, Source);
+	}
+
+public:
+	FScopedScriptTemplateValues(UObject* Object, UASClass* Anchor, UBlueprintGeneratedClass* BlueprintClass,
+		UObject* BlueprintDefault, UObject* ExplicitTemplate, bool bGraphEnabled)
+		: FGCObject(FGCObject::EFlags::RegisterLater)
+	{
+		if (!bGraphEnabled || !BlueprintClass || Object->GetClass() != BlueprintClass
+			|| Object->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject | RF_NeedLoad)
+			|| !BlueprintClass->IsChildOf(Anchor) || BlueprintClass->HasAnyClassFlags(CLASS_NewerVersionExists)
+			|| Anchor->HasAnyClassFlags(CLASS_NewerVersionExists)
+			|| !BlueprintDefault || BlueprintDefault->GetClass() != BlueprintClass
+			|| !BlueprintDefault->HasAnyFlags(RF_ClassDefaultObject)
+			|| BlueprintDefault->HasAnyFlags(RF_NeedLoad | RF_NeedInitialization))
+			return;
+
+		const UObject* ScriptDefault = Anchor->GetDefaultObject(false);
+		const UObject* Source = ExplicitTemplate ? ExplicitTemplate : BlueprintDefault;
+		if (!ScriptDefault || ScriptDefault->HasAnyFlags(RF_NeedLoad | RF_NeedPostLoad | RF_NeedInitialization)
+			|| Source->GetClass() != BlueprintClass || Source->HasAnyFlags(RF_NeedLoad | RF_NeedInitialization))
+			return;
+
+		for (FProperty* P = Anchor->PropertyLink; P; P = P->PropertyLinkNext)
+		{
+			if (!Cast<UASClass>(P->GetOwnerClass()) || P->ArrayDim != 1 || P->HasGetter() || P->HasSetter()
+				|| !SoloASBridge::Compat::IsPropertyInContainer(P, Anchor)
+				|| !HasAngelscriptPropertyTrait(P, EAngelscriptPropertyTrait::RuntimeGenerated)
+				|| P->HasAnyPropertyFlags(CPF_Transient | CPF_DuplicateTransient | CPF_NonPIEDuplicateTransient
+					| CPF_Config | CPF_GlobalConfig | CPF_SkipSerialization | SoloASBridge::Compat::VirtualPropertyFlag))
+				continue;
+
+			auto* Array = CastField<FArrayProperty>(P);
+			auto* Map = CastField<FMapProperty>(P);
+			auto* Set = CastField<FSetProperty>(P);
+			if (!Array && !Map && !Set && !P->IsA<FNumericProperty>() && !P->IsA<FBoolProperty>()
+				&& !P->IsA<FEnumProperty>() && !P->IsA<FObjectProperty>())
+				continue;
+
+			// 显式模板可以清空蓝图覆盖值，故须与叶蓝图比较。空值也可能是有效差量。
+			// Compare with the leaf Blueprint as an explicit template can clear its override.
+			const bool bTemplateDelta = Source != BlueprintDefault && !P->Identical_InContainer(Source, BlueprintDefault);
+			void* Live = P->ContainerPtrToValuePtr<void>(Object);
+			if (!bTemplateDelta && !(P->ContainsInstancedObjectProperty()
+				&& (!P->Identical_InContainer(Source, ScriptDefault)
+					|| (Array && FScriptArrayHelper(Array, Live).Num())
+					|| (Map && FScriptMapHelper(Map, Live).Num())
+					|| (Set && FScriptSetHelper(Set, Live).Num())
+					|| (P->IsA<FObjectProperty>() && CastFieldChecked<FObjectProperty>(P)->GetObjectPropertyValue(Live)))))
+				continue;
+
+			Values.Add({P, Live, P->AllocateAndInitializeValue()});
+		}
+		if (!Values.IsEmpty())
+		{
+			RegisterGCObject();
+			for (const FValue& V : Values)
+				MoveContainerValue(V.Property, V.Saved, V.Live);
+		}
+	}
+
+	~FScopedScriptTemplateValues() override
+	{
+		for (const FValue& V : Values)
+			MoveContainerValue(V.Property, V.Live, V.Saved);
+		UnregisterGCObject();
+		for (const FValue& V : Values)
+			V.Property->DestroyAndFreeValue(V.Saved);
+	}
+
+	void AddReferencedObjects(FReferenceCollector& Collector) override
+	{
+		FReferenceCollectorArchive& Archive = Collector.GetVerySlowReferenceCollectorArchive();
+		for (const FValue& V : Values)
+			V.Property->SerializeItem(FStructuredArchiveFromArchive(Archive).GetSlot(), V.Saved, nullptr);
+	}
+
+	FString GetReferencerName() const override { return TEXT("FScopedScriptTemplateValues"); }
+};
+}
+
 static void RestoreScriptBlueprintDefaultProperties(
 	UObject* Object,
 	UASClass* Anchor,
@@ -2666,9 +2776,12 @@ void UASClass::StaticComponentConstructor(const FObjectInitializer& Initializer)
 			? BlueprintClass->GetDefaultObject(false)
 			: nullptr;
 		// Component construction runs after stock property initialization.
+		UObject* ExplicitTemplate = Initializer.GetArchetype();
+		const auto* Graph = const_cast<FObjectInitializer&>(Initializer).GetInstancingGraph();
+		const bool bGraphEnabled = !Graph || Graph->IsSubobjectInstancingEnabled();
 		SoloASBridge::Compat::AddActorPostInitCallback(
             const_cast<FObjectInitializer&>(Initializer), Object, Class,
-			[Object, bApplyDefaults, bConstructedBeforePropertyInit, BlueprintClass, BlueprintDefault]()
+			[Object, Class, ExplicitTemplate, bGraphEnabled, bApplyDefaults, bConstructedBeforePropertyInit, BlueprintClass, BlueprintDefault]()
 			{
 				FAngelscriptExecutionReadScope PostInitTypeLifetimeScope;
 				UASClass* Anchor = GetFirstASClass(Object);
@@ -2691,12 +2804,13 @@ void UASClass::StaticComponentConstructor(const FObjectInitializer& Initializer)
 					return;
 				}
 
-				ExecuteConstructFunction(Object, Anchor);
-
-				if (bApplyDefaults)
-					ExecuteDefaultsFunctions(Object, Anchor);
-
-				RestoreScriptBlueprintDefaultProperties(Object, Anchor, BlueprintClass, BlueprintDefault);
+				{
+					FScopedScriptTemplateValues Saved(Object, Anchor, BlueprintClass, BlueprintDefault, ExplicitTemplate, bGraphEnabled && Anchor == Class);
+					ExecuteConstructFunction(Object, Anchor);
+					if (bApplyDefaults)
+						ExecuteDefaultsFunctions(Object, Anchor);
+					RestoreScriptBlueprintDefaultProperties(Object, Anchor, BlueprintClass, BlueprintDefault);
+				}
 
 				AngelscriptRuntimeGcMirror::TrackRuntimeObjectWithMirror(
 					Object, Type);
@@ -2805,11 +2919,14 @@ void UASClass::StaticObjectConstructor(const FObjectInitializer& Initializer)
 			? BlueprintClass->GetDefaultObject(false)
 			: nullptr;
 		// Object construction runs after stock property initialization.
+		UObject* ExplicitTemplate = Initializer.GetArchetype();
+		const auto* Graph = const_cast<FObjectInitializer&>(Initializer).GetInstancingGraph();
+		const bool bGraphEnabled = !Graph || Graph->IsSubobjectInstancingEnabled();
 		SoloASBridge::Compat::AddActorPostInitCallback(
             const_cast<FObjectInitializer&>(Initializer), Object, Class,
                                                                                                           
                                                                                                            
-			[Object, bApplyDefaults, bConstructedBeforePropertyInit, BlueprintClass, BlueprintDefault, bBlueprintCarrierDefaults]()
+			[Object, Class, ExplicitTemplate, bGraphEnabled, bApplyDefaults, bConstructedBeforePropertyInit, BlueprintClass, BlueprintDefault, bBlueprintCarrierDefaults]()
                                                                                                          
                                                                                                                  
 			{
@@ -2840,12 +2957,13 @@ void UASClass::StaticObjectConstructor(const FObjectInitializer& Initializer)
 					return;
 				}
 
-				ExecuteConstructFunction(Object, Anchor);
-
-				if (bApplyDefaults)
-					ExecuteDefaultsFunctions(Object, Anchor);
-
-				RestoreScriptBlueprintDefaultProperties(Object, Anchor, BlueprintClass, BlueprintDefault);
+				{
+					FScopedScriptTemplateValues Saved(Object, Anchor, BlueprintClass, BlueprintDefault, ExplicitTemplate, bGraphEnabled && Anchor == Class);
+					ExecuteConstructFunction(Object, Anchor);
+					if (bApplyDefaults)
+						ExecuteDefaultsFunctions(Object, Anchor);
+					RestoreScriptBlueprintDefaultProperties(Object, Anchor, BlueprintClass, BlueprintDefault);
+				}
 
 				AngelscriptRuntimeGcMirror::TrackRuntimeObjectWithMirror(
 					Object, Type);
