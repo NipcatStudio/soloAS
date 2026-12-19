@@ -2552,7 +2552,7 @@ void UASClass::StaticActorConstructor(const FObjectInitializer& Initializer)
 // 构造只执行一次。由 UE 在随后复制实际模板并实例化整个子对象图，包括蓝图 CDO 和 SCS 模板。
 // Construct once, then let UE copy the actual template and instance its graph, including Blueprint CDOs and SCS templates.
 static void ConstructScriptFields(const FObjectInitializer& Initializer, UASClass* Class, bool bApplyDefaults,
-	bool bRemovedScriptClass, bool bDeferDefaults)
+	bool bRemovedScriptClass, bool bHasVerifiedBlueprintAncestry)
 {
 	UObject* Object = Initializer.GetObj();
 	if (bRemovedScriptClass)
@@ -2566,6 +2566,12 @@ static void ConstructScriptFields(const FObjectInitializer& Initializer, UASClas
 
 	if (!Class->ScriptTypePtr)
 		return;
+
+	// 普通蓝图和显式模板必须先执行默认值，否则会覆盖已实例化的容器或模板显式清空的值。
+	// Run defaults before UE copies Blueprint or explicit templates so instanced containers and explicit clears survive.
+	const bool bDeferDefaults = bHasVerifiedBlueprintAncestry
+		&& Object->GetClass() == Class && (Object->HasAnyFlags(RF_ClassDefaultObject)
+			|| !Initializer.GetArchetype() || Initializer.GetArchetype() == Class->GetDefaultObject(false));
 
 	new(Object) asCScriptObject(static_cast<asCObjectType*>(Class->ScriptTypePtr));
 	ExecuteConstructFunction(Object, Class);
@@ -2622,15 +2628,12 @@ void UASClass::StaticComponentConstructor(const FObjectInitializer& Initializer)
 	Component->PrimaryComponentTick.bCanEverTick = Class->bCanEverTick;
 	Component->PrimaryComponentTick.bStartWithTickEnabled = Class->bStartWithTickEnabled;
 
-	const bool bBlueprintCarrierDefaults = Class->VerifiedBlueprintAncestry.Num() != 0
-		&& Object->GetClass() == Class && (Object->HasAnyFlags(RF_ClassDefaultObject)
-			|| !Initializer.GetArchetype() || Initializer.GetArchetype() == Class->GetDefaultObject(false));
-
 	// Construct the C++ part of the angelscript scriptobject
 	const bool bIsScriptAllocation = CurrentObjectInitializers.Num() != 0 && CurrentObjectInitializers.Last().GetObj() == Object;
 
 	if (!bIsScriptAllocation)
-		ConstructScriptFields(Initializer, Class, bApplyDefaults, bRemovedScriptClass, bBlueprintCarrierDefaults);
+		ConstructScriptFields(Initializer, Class, bApplyDefaults, bRemovedScriptClass,
+			Class->VerifiedBlueprintAncestry.Num() != 0);
                                                                                                              
 }
 
@@ -2653,10 +2656,6 @@ void UASClass::StaticObjectConstructor(const FObjectInitializer& Initializer)
 		UE_LOG(Angelscript, Fatal, TEXT("ASR-CONSTRUCTION-TYPE-NOT-READY: %s"), *Object->GetPathName());
 	}
                                                                                                                         
-	const bool bBlueprintCarrierDefaults = Class->VerifiedBlueprintAncestry.Num() != 0
-		&& Object->GetClass() == Class && (Object->HasAnyFlags(RF_ClassDefaultObject)
-			|| !Initializer.GetArchetype() || Initializer.GetArchetype() == Class->GetDefaultObject(false));
-                                                                                                         
 
 #if AS_CAN_HOTRELOAD
 	const bool bApplyDefaults = !GConstructASObjectWithoutDefaults;
@@ -2672,7 +2671,8 @@ void UASClass::StaticObjectConstructor(const FObjectInitializer& Initializer)
 	const bool bIsScriptAllocation = CurrentObjectInitializers.Num() != 0 && CurrentObjectInitializers.Last().GetObj() == Object;
 
 	if (!bIsScriptAllocation)
-		ConstructScriptFields(Initializer, Class, bApplyDefaults, bRemovedScriptClass, bBlueprintCarrierDefaults);
+		ConstructScriptFields(Initializer, Class, bApplyDefaults, bRemovedScriptClass,
+			Class->VerifiedBlueprintAncestry.Num() != 0);
                                                                                                                
 }
 
