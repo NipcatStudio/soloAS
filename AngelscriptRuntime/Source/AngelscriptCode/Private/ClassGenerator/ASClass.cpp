@@ -103,10 +103,11 @@ class FScopedScriptTemplateValues final : public FGCObject
 
 public:
 	FScopedScriptTemplateValues(UObject* Object, UASClass* Anchor, UBlueprintGeneratedClass* BlueprintClass,
-		UObject* BlueprintDefault, UObject* ExplicitTemplate, bool bGraphEnabled)
+		UObject* BlueprintDefault, UObject* ExplicitTemplate, bool bGraphEnabled, bool bIsLeafAnchor)
 		: FGCObject(FGCObject::EFlags::RegisterLater)
 	{
-		if (!bGraphEnabled || !BlueprintClass || Object->GetClass() != BlueprintClass
+		const bool bHasExplicitTemplate = ExplicitTemplate != nullptr && ExplicitTemplate != BlueprintDefault;
+		if (!bIsLeafAnchor || (!bGraphEnabled && !bHasExplicitTemplate) || !BlueprintClass || Object->GetClass() != BlueprintClass
 			|| Object->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject | RF_NeedLoad)
 			|| !BlueprintClass->IsChildOf(Anchor) || BlueprintClass->HasAnyClassFlags(CLASS_NewerVersionExists)
 			|| Anchor->HasAnyClassFlags(CLASS_NewerVersionExists)
@@ -133,15 +134,21 @@ public:
 			auto* Array = CastField<FArrayProperty>(P);
 			auto* Map = CastField<FMapProperty>(P);
 			auto* Set = CastField<FSetProperty>(P);
+			const bool bContainsInstanced = P->ContainsInstancedObjectProperty();
+			if (!bGraphEnabled && bContainsInstanced)
+				continue;
 			if (!Array && !Map && !Set && !P->IsA<FNumericProperty>() && !P->IsA<FBoolProperty>()
-				&& !P->IsA<FEnumProperty>() && !P->IsA<FObjectProperty>())
+				&& !P->IsA<FEnumProperty>() && !P->IsA<FObjectProperty>()
+				&& !P->IsA<FSoftObjectProperty>() && !P->IsA<FNameProperty>()
+				&& !P->IsA<FStrProperty>() && !P->IsA<FTextProperty>()
+				&& !P->IsA<FStructProperty>())
 				continue;
 
 			// 显式模板可以清空蓝图覆盖值，故须与叶蓝图比较。空值也可能是有效差量。
 			// Compare with the leaf Blueprint as an explicit template can clear its override.
 			const bool bTemplateDelta = Source != BlueprintDefault && !P->Identical_InContainer(Source, BlueprintDefault);
 			void* Live = P->ContainerPtrToValuePtr<void>(Object);
-			if (!bTemplateDelta && !(P->ContainsInstancedObjectProperty()
+			if (!bTemplateDelta && !(bGraphEnabled && bContainsInstanced
 				&& (!P->Identical_InContainer(Source, ScriptDefault)
 					|| (Array && FScriptArrayHelper(Array, Live).Num())
 					|| (Map && FScriptMapHelper(Map, Live).Num())
@@ -2805,7 +2812,7 @@ void UASClass::StaticComponentConstructor(const FObjectInitializer& Initializer)
 				}
 
 				{
-					FScopedScriptTemplateValues Saved(Object, Anchor, BlueprintClass, BlueprintDefault, ExplicitTemplate, bGraphEnabled && Anchor == Class);
+					FScopedScriptTemplateValues Saved(Object, Anchor, BlueprintClass, BlueprintDefault, ExplicitTemplate, bGraphEnabled, Anchor == Class);
 					ExecuteConstructFunction(Object, Anchor);
 					if (bApplyDefaults)
 						ExecuteDefaultsFunctions(Object, Anchor);
@@ -2958,7 +2965,7 @@ void UASClass::StaticObjectConstructor(const FObjectInitializer& Initializer)
 				}
 
 				{
-					FScopedScriptTemplateValues Saved(Object, Anchor, BlueprintClass, BlueprintDefault, ExplicitTemplate, bGraphEnabled && Anchor == Class);
+					FScopedScriptTemplateValues Saved(Object, Anchor, BlueprintClass, BlueprintDefault, ExplicitTemplate, bGraphEnabled, Anchor == Class);
 					ExecuteConstructFunction(Object, Anchor);
 					if (bApplyDefaults)
 						ExecuteDefaultsFunctions(Object, Anchor);
